@@ -83,7 +83,13 @@ import { onClickOutside } from '@vueuse/core';
 import { useAlertStore } from '@/stores/alertStore';
 import { useUserStore } from '@/stores/UserStore';
 import { supabase } from '@/lib/supabaseClient';
-import { useGoogleMaps } from '@/composables/googleMaps';
+import {
+  loadLeaflet,
+  reverseGeocode,
+  geocode,
+  OSM_TILES_URL,
+  OSM_ATTRIBUTION,
+} from '@/composables/openStreetMap';
 
 const alertStore = useAlertStore();
 const userStore = useUserStore();
@@ -107,86 +113,72 @@ const recipients = [
 
 let map = null;
 let marker = null;
-let geocoder = null;
 let addressTimeout = null;
 
-const minimalStyle = [
-  { featureType: 'all', elementType: 'labels', stylers: [{ visibility: 'on' }] },
-  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#ffffff' }] },
-  { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#e9e9e9' }] },
-  { featureType: 'landscape', elementType: 'geometry', stylers: [{ color: '#f5f5f5' }] },
-];
+const getAddressFromCoords = async (lat, lng) => {
+  try {
+    userAddress.value = (await reverseGeocode(lat, lng)) || 'Endereço não encontrado';
+  } catch (error) {
+    console.error('Erro ao buscar o endereço:', error);
+    userAddress.value = 'Endereço não encontrado';
+  }
+};
 
-const getAddressFromCoords = (lat, lng) => {
-  if (!geocoder) return;
-  geocoder.geocode({ location: { lat, lng } }, (results, status) => {
-    if (status === 'OK' && results[0]) {
-      userAddress.value = results[0].formatted_address;
+const getCoordsFromAddress = async (address) => {
+  try {
+    const coords = await geocode(address);
+    if (!coords) return;
+    userLocation.value = coords;
+    if (map) {
+      marker.setLatLng(coords);
+      map.panTo(coords);
     } else {
-      userAddress.value = 'Endereço não encontrado';
+      // GPS was denied: the typed address is the only way to show the map
+      initMap(coords.lat, coords.lng, { fillAddress: false });
     }
-  });
+  } catch (error) {
+    console.error('Erro ao buscar a localização do endereço:', error);
+  }
 };
 
-const getCoordsFromAddress = (address) => {
-  if (!geocoder) return;
-  geocoder.geocode({ address }, (results, status) => {
-    if (status === 'OK' && results[0]) {
-      const location = results[0].geometry.location;
-      const lat = location.lat();
-      const lng = location.lng();
-      userLocation.value = { lat, lng };
-      if (marker) marker.setPosition({ lat, lng });
-      if (map) map.panTo({ lat, lng });
-    }
-  });
-};
-
+// 1 s and not less: Nominatim allows at most 1 request per second
 const onAddressInput = () => {
   clearTimeout(addressTimeout);
   addressTimeout = setTimeout(() => {
     if (userAddress.value && userAddress.value.length > 5) {
       getCoordsFromAddress(userAddress.value);
     }
-  }, 600);
+  }, 1000);
 };
 
 const moveMarker = (lat, lng) => {
-  marker.setPosition({ lat, lng });
+  marker.setLatLng({ lat, lng });
   userLocation.value = { lat, lng };
   getAddressFromCoords(lat, lng);
   map.panTo({ lat, lng });
 };
 
-const initMap = async (lat, lng) => {
+// The form slides in with a CSS transition: Leaflet measures the container while
+// it is still moving and leaves grey tiles unless told to measure it again
+const refreshMapSize = () => setTimeout(() => map?.invalidateSize(), 400);
+
+const initMap = async (lat, lng, { fillAddress = true } = {}) => {
   try {
-    const maps = await useGoogleMaps();
-    const [{ Map }, { Geocoder }, { Marker }] = await Promise.all([
-      maps.importLibrary('maps'),
-      maps.importLibrary('geocoding'),
-      maps.importLibrary('marker'),
-    ]);
+    const L = await loadLeaflet();
+    if (map) return;
 
-    geocoder = new Geocoder();
+    map = L.map(mapEl.value, { zoomControl: false }).setView([lat, lng], 15);
+    L.tileLayer(OSM_TILES_URL, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(map);
+    marker = L.marker([lat, lng], { draggable: true, title: 'Você está aqui!' }).addTo(map);
 
-    map = new Map(mapEl.value, {
-      center: { lat, lng },
-      zoom: 15,
-      styles: minimalStyle,
-      disableDefaultUI: true,
+    if (fillAddress) getAddressFromCoords(lat, lng);
+
+    marker.on('dragend', () => {
+      const position = marker.getLatLng();
+      moveMarker(position.lat, position.lng);
     });
-
-    marker = new Marker({
-      position: { lat, lng },
-      map,
-      draggable: true,
-      title: 'Você está aqui!',
-    });
-
-    getAddressFromCoords(lat, lng);
-
-    marker.addListener('dragend', (event) => moveMarker(event.latLng.lat(), event.latLng.lng()));
-    map.addListener('click', (event) => moveMarker(event.latLng.lat(), event.latLng.lng()));
+    map.on('click', (event) => moveMarker(event.latlng.lat, event.latlng.lng));
+    refreshMapSize();
   } catch (error) {
     console.error('Erro ao carregar o mapa:', error);
     alertStore.addGlobalError('Não foi possível carregar o mapa. Digite o endereço.');
@@ -215,6 +207,7 @@ const locateUser = () => {
 // not as soon as the page loads
 watch(openForm, (open) => {
   if (open && !map) locateUser();
+  if (open && map) refreshMapSize();
   // Each opening starts a new request
   if (open) callList.value = [];
 });
@@ -385,6 +378,8 @@ onClickOutside(formContainer, () => (openForm.value = false));
         width: 100%;
         height: 200px;
         border-radius: 20px;
+        // Keeps Leaflet's internal z-indexes (400 to 1000) inside the map
+        isolation: isolate;
       }
 
       .checkbox-group {
