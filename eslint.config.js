@@ -23,6 +23,12 @@ export default [
     },
   },
 
+  // Vercel Functions run on Node, not in the browser
+  {
+    files: ['api/**/*.js'],
+    languageOptions: { globals: globals.node },
+  },
+
   // Last: turns off the formatting rules that Prettier owns
   prettier,
 ];
